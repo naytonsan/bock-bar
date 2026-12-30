@@ -1,0 +1,5 @@
+/target/
+BockBar.exe
+*.pdb
+.DS_Store
+Thumbs.db
