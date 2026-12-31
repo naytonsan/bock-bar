@@ -158,7 +158,7 @@ pub fn open_ico_generator_dialog(owner_hwnd: HWND, icons_dir: PathBuf) {
     let state = Rc::new(RefCell::new(IcoDialogState {
         icons_dir,
         source_path: None,
-        apply_padding: true,
+        apply_padding: false,
         preview_bgra: None,
         preview_size: 0,
         status_text: "6 tamanhos: 256, 64, 48, 32, 24, 16 px (32-bit RGBA)".to_string(),
@@ -237,8 +237,8 @@ unsafe fn populate_dialog_controls(
     let _ = btn_pick;
     y += btn_h + gap;
 
-    let chk_pad = create_ctrl(hwnd, hinst, w!("BUTTON"), "Margem de respiro 10% (Win 11)", BS_AUTOCHECKBOX, col_x, y, btn_w, scale_for_dpi(24, dpi), ID_CHK_PADDING, font);
-    let _ = SendMessageW(chk_pad, BM_SETCHECK, WPARAM(BST_CHECKED_VALUE), LPARAM(0));
+    let chk_pad = create_ctrl(hwnd, hinst, w!("BUTTON"), "Margem extra (6%)", BS_AUTOCHECKBOX, col_x, y, btn_w, scale_for_dpi(24, dpi), ID_CHK_PADDING, font);
+    let _ = SendMessageW(chk_pad, BM_SETCHECK, WPARAM(0), LPARAM(0));
     y += scale_for_dpi(24, dpi) + gap;
 
     let _btn_save = create_ctrl(hwnd, hinst, w!("BUTTON"), "Gerar e salvar .ico...", BS_PUSHBUTTON, col_x, y, btn_w, btn_h, ID_BTN_SAVE, font);

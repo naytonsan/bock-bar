@@ -53,6 +53,14 @@ fn migrate_external_shortcuts(config: &mut BarConfig, base_dir: &Path, shortcuts
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() == 4 && args[1] == "--gen-ico" {
+        if ico_generator::generate_ico_from_file(Path::new(&args[2]), Path::new(&args[3]), false).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+
     unsafe {
         // Keep only one instance active so Windows autostart + manual launches never duplicate bars.
         let mutex = CreateMutexW(None, true, w!("Local\\BockBarSingleInstanceMutex"));

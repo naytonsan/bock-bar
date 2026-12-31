@@ -680,7 +680,7 @@ unsafe fn prompt_and_change_icon(hwnd: HWND, shared: &SharedBarState, idx: usize
     let target_ico = icons_dir.join(format!("{}.ico", sanitize_filename(&label)));
 
     let save_ok = if detect_source_kind(&src_path).is_some() {
-        generate_ico_from_file(&src_path, &target_ico, true).is_ok()
+        generate_ico_from_file(&src_path, &target_ico, false).is_ok()
     } else if src_path
         .extension()
         .and_then(|e| e.to_str())

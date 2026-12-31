@@ -1,6 +1,6 @@
 use crate::portable_storage::sanitize_filename;
 use ico::{IconDir, IconDirEntry, IconImage, ResourceType};
-use image::imageops::{overlay, resize, FilterType};
+use image::imageops::{crop_imm, overlay, resize, FilterType};
 use image::RgbaImage;
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 
 /// Standard multi-size Windows 11 icon layers (256px is PNG-compressed inside `.ico`).
 pub const WINDOWS_ICO_SIZES: &[u32] = &[256, 64, 48, 32, 24, 16];
-/// Recommended transparent breathing margin on each side (~10%).
-pub const DEFAULT_PADDING_RATIO: f32 = 0.10;
+/// Optional extra transparent margin on each side (~6%) when padding is explicitly enabled.
+pub const DEFAULT_PADDING_RATIO: f32 = 0.06;
+const ALPHA_TRIM_THRESHOLD: u8 = 8;
 
 /// Supported vector or raster source formats for `.ico` generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,19 +58,58 @@ pub fn render_rgba_square(source: &Path, size: u32, apply_padding: bool) -> Resu
     }
 }
 
+/// Returns the tight non-transparent bounding box `(min_x, min_y, max_x_excl, max_y_excl)`.
+///
+/// Auto-trimming prevents double padding when source PNG/SVG files already carry empty margins.
+pub fn find_alpha_bounding_box(rgba: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x: u32 = 0;
+    let mut max_y: u32 = 0;
+    let mut found = false;
+
+    for y in 0..height {
+        let row_offset = (y * width * 4) as usize;
+        for x in 0..width {
+            let alpha = rgba[row_offset + (x * 4 + 3) as usize];
+            if alpha > ALPHA_TRIM_THRESHOLD {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x + 1);
+                max_y = max_y.max(y + 1);
+                found = true;
+            }
+        }
+    }
+
+    if found {
+        Some((min_x, min_y, max_x, max_y))
+    } else {
+        None
+    }
+}
+
 fn render_png_square(source: &Path, size: u32, apply_padding: bool) -> Result<Vec<u8>, String> {
     let loaded = image::open(source)
         .map_err(|err| format!("Falha ao abrir PNG '{}': {err}", source.display()))?
         .to_rgba8();
 
-    let src_w = loaded.width().max(1) as f32;
-    let src_h = loaded.height().max(1) as f32;
+    let cropped = if let Some((min_x, min_y, max_x, max_y)) =
+        find_alpha_bounding_box(loaded.as_raw(), loaded.width(), loaded.height())
+    {
+        crop_imm(&loaded, min_x, min_y, max_x - min_x, max_y - min_y).to_image()
+    } else {
+        loaded
+    };
+
+    let src_w = cropped.width().max(1) as f32;
+    let src_h = cropped.height().max(1) as f32;
     let max_dim = inner_canvas_extent(size, apply_padding);
     let scale = (max_dim / src_w).min(max_dim / src_h);
     let dst_w = (src_w * scale).round().clamp(1.0, size as f32) as u32;
     let dst_h = (src_h * scale).round().clamp(1.0, size as f32) as u32;
 
-    let resized = resize(&loaded, dst_w, dst_h, FilterType::Lanczos3);
+    let resized = resize(&cropped, dst_w, dst_h, FilterType::Lanczos3);
     let mut canvas = RgbaImage::new(size, size);
     let offset_x = ((size - dst_w) / 2) as i64;
     let offset_y = ((size - dst_h) / 2) as i64;
@@ -83,13 +123,18 @@ fn render_svg_square(source: &Path, size: u32, apply_padding: bool) -> Result<Ve
     let tree = Tree::from_data(&bytes, &Options::default())
         .map_err(|err| format!("SVG inválido '{}': {err}", source.display()))?;
 
-    let svg_size = tree.size();
-    let src_w = svg_size.width().max(1.0);
-    let src_h = svg_size.height().max(1.0);
+    let bbox = tree.root().bounding_box();
+    let (origin_x, origin_y, src_w, src_h) = if bbox.width() > 0.0 && bbox.height() > 0.0 {
+        (bbox.left(), bbox.top(), bbox.width(), bbox.height())
+    } else {
+        let svg_size = tree.size();
+        (0.0, 0.0, svg_size.width().max(1.0), svg_size.height().max(1.0))
+    };
+
     let max_dim = inner_canvas_extent(size, apply_padding);
     let scale = (max_dim / src_w).min(max_dim / src_h);
-    let tx = (size as f32 - src_w * scale) / 2.0;
-    let ty = (size as f32 - src_h * scale) / 2.0;
+    let tx = (size as f32 - src_w * scale) / 2.0 - origin_x * scale;
+    let ty = (size as f32 - src_h * scale) / 2.0 - origin_y * scale;
 
     let mut pixmap =
         Pixmap::new(size, size).ok_or_else(|| "Falha ao alocar buffer SVG".to_string())?;
@@ -246,6 +291,31 @@ mod tests {
         assert_eq!(data[3], 0);
         let center_alpha = data[((128 * 256 + 128) * 4) + 3];
         assert_eq!(center_alpha, 255);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_trims_empty_png_margins_to_fill_canvas() {
+        let dir = test_temp_dir("autotrim");
+        let src = dir.join("padded.png");
+        let out = dir.join("trimmed.ico");
+
+        let mut img = RgbaImage::new(200, 200);
+        let inner = RgbaImage::from_pixel(100, 100, image::Rgba([0, 120, 212, 255]));
+        overlay(&mut img, &inner, 50, 50);
+        img.save(&src).expect("save padded png");
+
+        let count = generate_ico_from_file(&src, &out, false).expect("generate trimmed ico");
+        assert_eq!(count, 6);
+
+        let reader = File::open(&out).expect("open ico");
+        let parsed = IconDir::read(reader).expect("read ico");
+        let large = parsed.entries()[0].decode().expect("decode 256px");
+        let data = large.rgba_data();
+        // Edge midpoint must now be opaque because the 50px transparent margin was trimmed away.
+        let edge_alpha = data[((128 * 256 + 4) * 4) + 3];
+        assert_eq!(edge_alpha, 255);
 
         let _ = fs::remove_dir_all(&dir);
     }
