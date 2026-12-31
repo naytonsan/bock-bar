@@ -17,6 +17,8 @@ pub enum BarMode {
 pub struct ShortcutEntry {
     pub path: String,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_icon: Option<String>,
 }
 
 /// Persistent user configuration stored as JSON under `%APPDATA%\BockBar\config.json`.
@@ -146,6 +148,7 @@ pub fn add_shortcut_at(
     let entry = ShortcutEntry {
         label: derive_shortcut_label(&normalized),
         path: normalized,
+        custom_icon: None,
     };
 
     match index {
@@ -153,6 +156,21 @@ pub fn add_shortcut_at(
         None => shortcuts.push(entry),
     }
     true
+}
+
+/// Counts shortcuts whose resolved target path does not exist on disk.
+pub fn count_broken_shortcuts(shortcuts: &[ShortcutEntry], base_dir: &Path) -> usize {
+    shortcuts
+        .iter()
+        .filter(|entry| !crate::portable_storage::resolve_stored_path(&entry.path, base_dir).exists())
+        .count()
+}
+
+/// Removes shortcuts whose resolved target path does not exist on disk and returns how many were removed.
+pub fn remove_broken_shortcuts(shortcuts: &mut Vec<ShortcutEntry>, base_dir: &Path) -> usize {
+    let before = shortcuts.len();
+    shortcuts.retain(|entry| crate::portable_storage::resolve_stored_path(&entry.path, base_dir).exists());
+    before - shortcuts.len()
 }
 
 #[cfg(test)]

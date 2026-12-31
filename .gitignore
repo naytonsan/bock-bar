@@ -1,5 +1,9 @@
 /target/
+Atalhos/
+ico/
 BockBar.exe
 *.pdb
 .DS_Store
 Thumbs.db
+
+imagens/

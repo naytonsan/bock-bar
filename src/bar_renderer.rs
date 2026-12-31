@@ -1,9 +1,11 @@
 use crate::bar_layout::{scale_for_dpi, BarHitTarget, BarLayoutMetrics, PixelRect};
+use crate::portable_storage::resolve_stored_path;
 use crate::shell_icons::ShortcutIconCache;
 use crate::shortcut_config::ShortcutEntry;
 use crate::windows_theme::BarColorPalette;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush,
@@ -18,6 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 pub struct BarRenderParams<'a> {
     pub layout: &'a BarLayoutMetrics,
     pub shortcuts: &'a [ShortcutEntry],
+    pub base_dir: &'a Path,
     pub icons: &'a mut ShortcutIconCache,
     pub palette: &'a BarColorPalette,
     pub hovered: BarHitTarget,
@@ -111,7 +114,17 @@ unsafe fn draw_shortcuts(dc: HDC, params: &mut BarRenderParams<'_>) {
             draw_slot_pill(dc, rect, params.palette.hover_fill, params.dpi);
         }
 
-        if let Some(icon) = params.icons.get_or_load(&entry.path) {
+        let resolved_path = resolve_stored_path(&entry.path, params.base_dir);
+        let resolved_custom = entry
+            .custom_icon
+            .as_deref()
+            .map(|rel| resolve_stored_path(rel, params.base_dir));
+
+        if let Some(icon) = params.icons.get_or_load_with_override(
+            &resolved_path,
+            resolved_custom.as_deref(),
+            icon_size,
+        ) {
             let draw_x = rect.left + ((rect.right - rect.left) - icon_size) / 2;
             let draw_y = rect.top + ((rect.bottom - rect.top) - icon_size) / 2;
             // DrawIconEx into an opaque memory DC avoids DWM alpha-channel holes.
@@ -126,8 +139,51 @@ unsafe fn draw_shortcuts(dc: HDC, params: &mut BarRenderParams<'_>) {
                 None,
                 DI_NORMAL,
             );
+        } else {
+            draw_broken_placeholder(dc, rect, params.palette, params.dpi);
         }
     }
+}
+
+unsafe fn draw_broken_placeholder(
+    dc: HDC,
+    rect: PixelRect,
+    palette: &BarColorPalette,
+    dpi: u32,
+) {
+    let inset = scale_for_dpi(6, dpi);
+    let badge = PixelRect {
+        left: rect.left + inset,
+        top: rect.top + inset,
+        right: rect.right - inset,
+        bottom: rect.bottom - inset,
+    };
+    let pen = CreatePen(PS_SOLID, 1, palette.hint_text);
+    let brush = CreateSolidBrush(palette.hover_fill);
+    let old_p = SelectObject(dc, pen);
+    let old_b = SelectObject(dc, brush);
+    let radius = scale_for_dpi(6, dpi);
+    let _ = RoundRect(dc, badge.left, badge.top, badge.right, badge.bottom, radius, radius);
+    SelectObject(dc, old_p);
+    SelectObject(dc, old_b);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(brush);
+
+    let mut mark = to_wide("!");
+    let mut text_rect = RECT {
+        left: badge.left,
+        top: badge.top,
+        right: badge.right,
+        bottom: badge.bottom,
+    };
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, palette.hint_text);
+    let _ = DrawTextW(
+        dc,
+        &mut mark,
+        &mut text_rect,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 }
 
 unsafe fn draw_drop_indicator(

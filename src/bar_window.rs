@@ -5,12 +5,20 @@ use crate::bar_layout::{
 };
 use crate::bar_renderer::{paint_bar_double_buffered, BarRenderParams};
 use crate::context_menu::{show_bar_context_menu, MenuAction};
+use crate::ico_dialog::open_ico_generator_dialog;
+use crate::ico_generator::{detect_source_kind, generate_ico_from_file};
+use crate::portable_storage::{
+    delete_managed_shortcut_file, ensure_storage_folders, icons_folder, import_shortcut_into_store,
+    resolve_stored_path, sanitize_filename, shortcuts_folder, to_portable_stored_path,
+    update_lnk_icon,
+};
 use crate::shell_icons::{
-    launch_shortcut, open_directory, pick_shortcut_file, reveal_shortcut_in_explorer,
-    ShortcutIconCache,
+    launch_shortcut, open_directory, pick_icon_or_image, pick_shortcut_file,
+    reveal_shortcut_in_explorer, ShortcutIconCache,
 };
 use crate::shortcut_config::{
-    add_shortcut_at, resolve_config_dir, save_bar_config, BarConfig, BarMode,
+    add_shortcut_at, count_broken_shortcuts, remove_broken_shortcuts, resolve_config_dir,
+    save_bar_config, BarConfig, BarMode,
 };
 use crate::windows_autostart::{is_autostart_enabled, set_autostart_enabled};
 use crate::windows_theme::{load_active_palette, BarColorPalette};
@@ -65,6 +73,7 @@ fn hiword_i32(value: usize) -> i32 {
 struct BarWindowState {
     config: BarConfig,
     config_path: PathBuf,
+    base_dir: PathBuf,
     exe_path: PathBuf,
     dock: AppBarDockController,
     icons: ShortcutIconCache,
@@ -210,6 +219,7 @@ unsafe fn create_tooltip_window(owner_hwnd: HWND) -> HWND {
 pub fn create_bar_window(
     config: BarConfig,
     config_path: PathBuf,
+    base_dir: PathBuf,
     exe_path: PathBuf,
 ) -> Result<HWND, String> {
     let hinstance = unsafe { GetModuleHandleW(None) }.map_err(|err| err.to_string())?;
@@ -229,6 +239,7 @@ pub fn create_bar_window(
     let state = Rc::new(RefCell::new(BarWindowState {
         config,
         config_path,
+        base_dir,
         exe_path,
         dock: AppBarDockController::default(),
         icons: ShortcutIconCache::default(),
@@ -397,6 +408,7 @@ unsafe fn handle_paint(hwnd: HWND, shared: &SharedBarState) {
         let layout = st.current_layout(hwnd);
         let BarWindowState {
             config,
+            base_dir,
             icons,
             palette,
             hovered,
@@ -408,6 +420,7 @@ unsafe fn handle_paint(hwnd: HWND, shared: &SharedBarState) {
         let mut params = BarRenderParams {
             layout: &layout,
             shortcuts: &config.shortcuts,
+            base_dir,
             icons,
             palette,
             hovered: *hovered,
@@ -428,14 +441,19 @@ unsafe fn handle_drop_files(hwnd: HWND, shared: &SharedBarState, hdrop: HDROP) {
     if let Ok(mut st) = shared.try_borrow_mut() {
         let layout = st.current_layout(hwnd);
         let mut insert_at = compute_drop_slot_index(&layout, point.x);
+        let (shortcuts_dir, _) = ensure_storage_folders(&st.base_dir);
         let mut changed = false;
 
         for idx in 0..file_count {
             let len = DragQueryFileW(hdrop, idx, None) as usize;
             let mut buf = vec![0u16; len + 1];
             DragQueryFileW(hdrop, idx, Some(&mut buf));
-            let path = String::from_utf16_lossy(&buf[..len]);
-            if add_shortcut_at(&mut st.config.shortcuts, path, Some(insert_at)) {
+            let raw_path = String::from_utf16_lossy(&buf[..len]);
+            let stored_path = match import_shortcut_into_store(std::path::Path::new(&raw_path), &shortcuts_dir) {
+                Ok(imported) => to_portable_stored_path(&imported, &st.base_dir),
+                Err(_) => raw_path,
+            };
+            if add_shortcut_at(&mut st.config.shortcuts, stored_path, Some(insert_at)) {
                 insert_at += 1;
                 changed = true;
             }
@@ -568,7 +586,11 @@ unsafe fn handle_left_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
             let hit = hit_test_bar(&layout, x, y);
             if hit == pressed {
                 if let BarHitTarget::Shortcut(idx) = hit {
-                    launch_path = st.config.shortcuts.get(idx).map(|entry| entry.path.clone());
+                    launch_path = st
+                        .config
+                        .shortcuts
+                        .get(idx)
+                        .map(|entry| resolve_stored_path(&entry.path, &st.base_dir).to_string_lossy().to_string());
                 }
             }
         }
@@ -583,7 +605,7 @@ unsafe fn handle_left_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
 }
 
 unsafe fn handle_right_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
-    let (shortcut_index, count, mode, autostart) = {
+    let (shortcut_index, count, broken_count, mode, autostart) = {
         let Ok(st) = shared.try_borrow() else {
             return;
         };
@@ -595,6 +617,7 @@ unsafe fn handle_right_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
         (
             idx,
             st.config.shortcuts.len(),
+            count_broken_shortcuts(&st.config.shortcuts, &st.base_dir),
             st.config.mode,
             is_autostart_enabled(),
         )
@@ -603,9 +626,16 @@ unsafe fn handle_right_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
     let mut screen = POINT { x, y };
     let _ = ClientToScreen(hwnd, &mut screen);
 
-    let Some(action) =
-        show_bar_context_menu(hwnd, screen.x, screen.y, shortcut_index, count, mode, autostart)
-    else {
+    let Some(action) = show_bar_context_menu(
+        hwnd,
+        screen.x,
+        screen.y,
+        shortcut_index,
+        count,
+        broken_count,
+        mode,
+        autostart,
+    ) else {
         return;
     };
 
@@ -613,9 +643,14 @@ unsafe fn handle_right_up(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32) {
 }
 
 unsafe fn prompt_and_add_shortcut(hwnd: HWND, shared: &SharedBarState) {
-    if let Some(path) = pick_shortcut_file(hwnd) {
+    if let Some(raw_path) = pick_shortcut_file(hwnd) {
         if let Ok(mut st) = shared.try_borrow_mut() {
-            if add_shortcut_at(&mut st.config.shortcuts, path, None) {
+            let (shortcuts_dir, _) = ensure_storage_folders(&st.base_dir);
+            let stored_path = match import_shortcut_into_store(std::path::Path::new(&raw_path), &shortcuts_dir) {
+                Ok(imported) => to_portable_stored_path(&imported, &st.base_dir),
+                Err(_) => raw_path,
+            };
+            if add_shortcut_at(&mut st.config.shortcuts, stored_path, None) {
                 st.persist_config();
             }
         }
@@ -623,26 +658,88 @@ unsafe fn prompt_and_add_shortcut(hwnd: HWND, shared: &SharedBarState) {
     }
 }
 
+unsafe fn prompt_and_change_icon(hwnd: HWND, shared: &SharedBarState, idx: usize) {
+    let Some(selected) = pick_icon_or_image(hwnd) else {
+        return;
+    };
+    let src_path = std::path::PathBuf::from(&selected);
+
+    let (base_dir, resolved_shortcut, label) = {
+        let Ok(st) = shared.try_borrow() else { return };
+        let Some(entry) = st.config.shortcuts.get(idx) else {
+            return;
+        };
+        (
+            st.base_dir.clone(),
+            resolve_stored_path(&entry.path, &st.base_dir),
+            entry.label.clone(),
+        )
+    };
+
+    let (_, icons_dir) = ensure_storage_folders(&base_dir);
+    let target_ico = icons_dir.join(format!("{}.ico", sanitize_filename(&label)));
+
+    let save_ok = if detect_source_kind(&src_path).is_some() {
+        generate_ico_from_file(&src_path, &target_ico, true).is_ok()
+    } else if src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ico"))
+    {
+        if src_path == target_ico {
+            true
+        } else {
+            std::fs::copy(&src_path, &target_ico).is_ok()
+        }
+    } else {
+        false
+    };
+
+    if !save_ok {
+        return;
+    }
+
+    if resolved_shortcut
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+    {
+        let _ = update_lnk_icon(&resolved_shortcut, &target_ico);
+    }
+
+    if let Ok(mut st) = shared.try_borrow_mut() {
+        if let Some(entry) = st.config.shortcuts.get_mut(idx) {
+            entry.custom_icon = Some(to_portable_stored_path(&target_ico, &base_dir));
+        }
+        st.icons.clear_all();
+        st.persist_config();
+    }
+    let _ = InvalidateRect(hwnd, None, false);
+}
+
 unsafe fn execute_menu_action(hwnd: HWND, shared: &SharedBarState, action: MenuAction) {
     match action {
         MenuAction::OpenShortcut(idx) => {
-            let path = shared
-                .borrow()
-                .config
-                .shortcuts
-                .get(idx)
-                .map(|s| s.path.clone());
+            let path = {
+                let st = shared.borrow();
+                st.config
+                    .shortcuts
+                    .get(idx)
+                    .map(|s| resolve_stored_path(&s.path, &st.base_dir).to_string_lossy().to_string())
+            };
             if let Some(p) = path {
                 launch_shortcut(hwnd, &p);
             }
         }
+        MenuAction::ChangeShortcutIcon(idx) => prompt_and_change_icon(hwnd, shared, idx),
         MenuAction::RevealShortcut(idx) => {
-            let path = shared
-                .borrow()
-                .config
-                .shortcuts
-                .get(idx)
-                .map(|s| s.path.clone());
+            let path = {
+                let st = shared.borrow();
+                st.config
+                    .shortcuts
+                    .get(idx)
+                    .map(|s| resolve_stored_path(&s.path, &st.base_dir).to_string_lossy().to_string())
+            };
             if let Some(p) = path {
                 reveal_shortcut_in_explorer(hwnd, &p);
             }
@@ -670,13 +767,32 @@ unsafe fn execute_menu_action(hwnd: HWND, shared: &SharedBarState, action: MenuA
                 let mut st = shared.borrow_mut();
                 if idx < st.config.shortcuts.len() {
                     let removed = st.config.shortcuts.remove(idx);
-                    st.icons.remove(&removed.path);
+                    let resolved = resolve_stored_path(&removed.path, &st.base_dir);
+                    let shortcuts_dir = shortcuts_folder(&st.base_dir);
+                    let _ = delete_managed_shortcut_file(&resolved, &shortcuts_dir);
+                    st.icons.remove(&resolved.to_string_lossy());
                     st.persist_config();
                 }
             }
             let _ = InvalidateRect(hwnd, None, false);
         }
         MenuAction::AddShortcut => prompt_and_add_shortcut(hwnd, shared),
+        MenuAction::OpenIcoGenerator => {
+            let dir = icons_folder(&shared.borrow().base_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            open_ico_generator_dialog(hwnd, dir);
+        }
+        MenuAction::CleanBrokenShortcuts => {
+            {
+                let mut st = shared.borrow_mut();
+                let base_dir = st.base_dir.clone();
+                if remove_broken_shortcuts(&mut st.config.shortcuts, &base_dir) > 0 {
+                    st.icons.clear_all();
+                    st.persist_config();
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         MenuAction::SetMode(new_mode) => {
             {
                 let mut st = shared.borrow_mut();
@@ -694,6 +810,14 @@ unsafe fn execute_menu_action(hwnd: HWND, shared: &SharedBarState, action: MenuA
                 st.config.start_with_windows = next;
                 st.persist_config();
             }
+        }
+        MenuAction::OpenShortcutsFolder => {
+            let (dir, _) = ensure_storage_folders(&shared.borrow().base_dir);
+            open_directory(hwnd, &dir);
+        }
+        MenuAction::OpenIconsFolder => {
+            let (_, dir) = ensure_storage_folders(&shared.borrow().base_dir);
+            open_directory(hwnd, &dir);
         }
         MenuAction::OpenConfigFolder => open_directory(hwnd, &resolve_config_dir()),
         MenuAction::Exit => {

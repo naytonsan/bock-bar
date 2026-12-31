@@ -6,8 +6,8 @@ use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
 use windows::Win32::UI::Controls::Dialogs::{
-    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
-    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_NODEREFERENCELINKS,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
@@ -15,7 +15,8 @@ use windows::Win32::UI::Shell::{
     SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_LARGE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, MessageBoxW, HICON, MB_ICONERROR, MB_OK, SW_SHOWNORMAL,
+    DestroyIcon, LoadImageW, MessageBoxW, HICON, IMAGE_ICON, LR_LOADFROMFILE, MB_ICONERROR, MB_OK,
+    SW_SHOWNORMAL,
 };
 
 fn to_wide_null(text: &str) -> Vec<u16> {
@@ -86,23 +87,69 @@ fn load_clean_shell_icon(wide_path: &[u16]) -> Option<HICON> {
 }
 
 impl ShortcutIconCache {
-    /// Returns the cached icon for `path`, extracting a clean base icon on first access.
-    pub fn get_or_load(&mut self, path: &str) -> Option<HICON> {
-        let key = path.to_ascii_lowercase();
+    /// Returns the cached icon for a shortcut, preferring `custom_ico` when present on disk.
+    pub fn get_or_load_with_override(
+        &mut self,
+        resolved_path: &Path,
+        custom_ico: Option<&Path>,
+        icon_px: i32,
+    ) -> Option<HICON> {
+        let key = format!(
+            "{}|{}|{icon_px}",
+            resolved_path.to_string_lossy().to_ascii_lowercase(),
+            custom_ico
+                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+        );
         if let Some(owned) = self.entries.get(&key) {
             return Some(owned.0);
         }
 
-        let wide_path = to_wide_null(path);
-        let handle = load_clean_shell_icon(&wide_path)?;
+        let handle = if let Some(ico_path) = custom_ico.filter(|p| p.exists()) {
+            load_custom_ico_file(ico_path, icon_px)?
+        } else {
+            if !resolved_path.exists() {
+                return None;
+            }
+            let wide_path = to_wide_null(&resolved_path.to_string_lossy());
+            load_clean_shell_icon(&wide_path)?
+        };
+
         self.entries.insert(key, OwnedIcon(handle));
         Some(handle)
     }
 
-    /// Evicts a single cached icon when its shortcut is removed.
-    pub fn remove(&mut self, path: &str) {
-        let key = path.to_ascii_lowercase();
-        self.entries.remove(&key);
+    /// Clears all cached icons so newly updated custom icons repaint immediately.
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Evicts cached icons associated with a shortcut path.
+    pub fn remove(&mut self, resolved_path: &str) {
+        let prefix = format!("{}|", resolved_path.to_ascii_lowercase());
+        self.entries.retain(|key, _| !key.starts_with(&prefix));
+    }
+}
+
+fn load_custom_ico_file(ico_path: &Path, icon_px: i32) -> Option<HICON> {
+    let wide = to_wide_null(&ico_path.to_string_lossy());
+    let size = icon_px.max(16);
+    let handle = unsafe {
+        LoadImageW(
+            None,
+            PCWSTR(wide.as_ptr()),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_LOADFROMFILE,
+        )
+    }
+    .ok()?;
+    let hicon = HICON(handle.0);
+    if hicon.is_invalid() {
+        None
+    } else {
+        Some(hicon)
     }
 }
 
@@ -164,11 +211,73 @@ pub fn open_directory(hwnd: HWND, dir: &Path) {
 
 /// Prompts the user to pick an executable, shortcut, or file without dereferencing `.lnk` files.
 pub fn pick_shortcut_file(hwnd: HWND) -> Option<String> {
-    let filter: Vec<u16> =
-        "Atalhos e Programas\0*.lnk;*.exe;*.url;*.bat;*.cmd\0Todos os arquivos\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-    let title = to_wide_null("Adicionar atalho ao Bock Bar");
+    open_file_dialog(
+        hwnd,
+        "Atalhos e Programas\0*.lnk;*.exe;*.url;*.bat;*.cmd\0Todos os arquivos\0*.*\0\0",
+        "Adicionar atalho ao Bock Bar",
+        None,
+    )
+}
+
+/// Prompts the user to choose a PNG or SVG image for `.ico` conversion.
+pub fn pick_image_for_ico(hwnd: HWND) -> Option<String> {
+    open_file_dialog(
+        hwnd,
+        "Imagens PNG ou SVG\0*.png;*.svg\0PNG (*.png)\0*.png\0SVG (*.svg)\0*.svg\0\0",
+        "Escolher imagem PNG ou SVG",
+        None,
+    )
+}
+
+/// Prompts the user to choose a PNG, SVG, or ICO file to apply directly to a shortcut.
+pub fn pick_icon_or_image(hwnd: HWND) -> Option<String> {
+    open_file_dialog(
+        hwnd,
+        "Ícones e Imagens\0*.png;*.svg;*.ico\0PNG/SVG (*.png;*.svg)\0*.png;*.svg\0Ícone (*.ico)\0*.ico\0\0",
+        "Alterar ícone do atalho",
+        None,
+    )
+}
+
+/// Prompts the user for the output `.ico` file path, defaulting to `initial_dir`.
+pub fn pick_save_ico_path(hwnd: HWND, initial_dir: &Path, default_name: &str) -> Option<String> {
+    let filter: Vec<u16> = "Ícone do Windows (*.ico)\0*.ico\0\0".encode_utf16().collect();
+    let title = to_wide_null("Salvar ícone (.ico)");
+    let init_dir = to_wide_null(&initial_dir.to_string_lossy());
+    let def_ext = to_wide_null("ico");
+    let mut file_buf = vec![0u16; 1024];
+    for (idx, ch) in default_name.encode_utf16().take(file_buf.len() - 1).enumerate() {
+        file_buf[idx] = ch;
+    }
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: PCWSTR(init_dir.as_ptr()),
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    if !unsafe { GetSaveFileNameW(&mut ofn) }.as_bool() {
+        return None;
+    }
+    extract_wide_cstring(&file_buf)
+}
+
+fn open_file_dialog(
+    hwnd: HWND,
+    raw_filter: &str,
+    dialog_title: &str,
+    initial_dir: Option<&Path>,
+) -> Option<String> {
+    let filter: Vec<u16> = raw_filter.encode_utf16().collect();
+    let title = to_wide_null(dialog_title);
+    let init_dir = initial_dir.map(|d| to_wide_null(&d.to_string_lossy()));
     let mut file_buf = vec![0u16; 1024];
 
     let mut ofn = OPENFILENAMEW {
@@ -177,6 +286,10 @@ pub fn pick_shortcut_file(hwnd: HWND) -> Option<String> {
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
+        lpstrInitialDir: init_dir
+            .as_ref()
+            .map(|v| PCWSTR(v.as_ptr()))
+            .unwrap_or(PCWSTR::null()),
         lpstrTitle: PCWSTR(title.as_ptr()),
         // OFN_NODEREFERENCELINKS preserves `.lnk` paths instead of resolving them to targets.
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NODEREFERENCELINKS | OFN_NOCHANGEDIR,
@@ -187,12 +300,12 @@ pub fn pick_shortcut_file(hwnd: HWND) -> Option<String> {
     if !selected {
         return None;
     }
+    extract_wide_cstring(&file_buf)
+}
 
-    let end = file_buf
-        .iter()
-        .position(|&ch| ch == 0)
-        .unwrap_or(file_buf.len());
-    let path = String::from_utf16_lossy(&file_buf[..end]);
+fn extract_wide_cstring(buf: &[u16]) -> Option<String> {
+    let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..end]);
     if path.is_empty() {
         None
     } else {
