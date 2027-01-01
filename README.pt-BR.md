@@ -133,11 +133,12 @@ O arquivo fica em `%APPDATA%\BockBar\config.json`:
   "icon_size": 28,
   "bar_height": 44,
   "start_with_windows": true,
+  "autohide_show_delay_ms": 500,
   "shortcuts": []
 }
 ```
 
-Valores aceitos em `mode`: `"Docked"` (reserva espaço no topo) ou `"AutoHide"` (recolhe para uma faixa de 3px no topo).
+Valores aceitos em `mode`: `"Docked"` (reserva espaço no topo) ou `"AutoHide"` (recolhe para uma faixa de 3px no topo; aguarda `autohide_show_delay_ms` — padrão `500` ms — antes de abrir para evitar acionamentos acidentais).
 
 ---
 

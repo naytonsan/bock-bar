@@ -133,11 +133,12 @@ Settings live in `%APPDATA%\BockBar\config.json`:
   "icon_size": 28,
   "bar_height": 44,
   "start_with_windows": true,
+  "autohide_show_delay_ms": 500,
   "shortcuts": []
 }
 ```
 
-Valid `mode` values: `"Docked"` (reserves space at the top) or `"AutoHide"` (collapses to a 3px hover strip).
+Valid `mode` values: `"Docked"` (reserves space at the top) or `"AutoHide"` (collapses to a 3px hover strip; waits `autohide_show_delay_ms` — default `500` ms — before revealing to avoid accidental triggers).
 
 ---
 

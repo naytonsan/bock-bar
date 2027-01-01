@@ -1,6 +1,6 @@
 [package]
 name = "bock-bar"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "Lightweight pure-Rust native Win32 top shortcut bar for Windows 11"
 license = "MIT"

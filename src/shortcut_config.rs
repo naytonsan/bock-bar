@@ -21,6 +21,13 @@ pub struct ShortcutEntry {
     pub custom_icon: Option<String>,
 }
 
+/// Default hover delay before expanding the bar in Auto-hide mode (prevents accidental reveals).
+pub const DEFAULT_AUTOHIDE_SHOW_DELAY_MS: u32 = 500;
+
+fn default_autohide_show_delay_ms() -> u32 {
+    DEFAULT_AUTOHIDE_SHOW_DELAY_MS
+}
+
 /// Persistent user configuration stored as JSON under `%APPDATA%\BockBar\config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BarConfig {
@@ -28,6 +35,8 @@ pub struct BarConfig {
     pub icon_size: i32,
     pub bar_height: i32,
     pub start_with_windows: bool,
+    #[serde(default = "default_autohide_show_delay_ms")]
+    pub autohide_show_delay_ms: u32,
     pub shortcuts: Vec<ShortcutEntry>,
 }
 
@@ -38,6 +47,7 @@ impl Default for BarConfig {
             icon_size: 28,
             bar_height: 44,
             start_with_windows: true,
+            autohide_show_delay_ms: DEFAULT_AUTOHIDE_SHOW_DELAY_MS,
             shortcuts: Vec::new(),
         }
     }
@@ -99,9 +109,10 @@ pub fn load_bar_config(config_path: &Path) -> (BarConfig, bool) {
 
     match serde_json::from_str::<BarConfig>(&content) {
         Ok(mut config) => {
-            // Clamp dimensions so a hand-edited JSON file cannot create an unusable bar.
+            // Clamp dimensions and delay so a hand-edited JSON file cannot break the bar.
             config.icon_size = config.icon_size.clamp(16, 48);
             config.bar_height = config.bar_height.clamp(28, 80);
+            config.autohide_show_delay_ms = config.autohide_show_delay_ms.min(3000);
             (config, true)
         }
         Err(_) => (BarConfig::default(), false),
@@ -184,7 +195,27 @@ mod tests {
         assert_eq!(cfg.icon_size, 28);
         assert_eq!(cfg.bar_height, 44);
         assert!(cfg.start_with_windows);
+        assert_eq!(cfg.autohide_show_delay_ms, DEFAULT_AUTOHIDE_SHOW_DELAY_MS);
         assert!(cfg.shortcuts.is_empty());
+    }
+
+    #[test]
+    fn legacy_config_without_delay_defaults_to_500ms() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("bockbar_legacy_{}", std::process::id()));
+        let config_path = temp_dir.join("config.json");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+        fs::write(
+            &config_path,
+            r#"{"mode":"AutoHide","icon_size":28,"bar_height":44,"start_with_windows":true,"shortcuts":[]}"#,
+        )
+        .expect("write legacy config");
+
+        let (loaded, existed) = load_bar_config(&config_path);
+        assert!(existed);
+        assert_eq!(loaded.autohide_show_delay_ms, 500);
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]

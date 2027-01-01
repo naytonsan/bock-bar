@@ -1,4 +1,4 @@
-use crate::appbar_docking::{AppBarDockController, APPBAR_CALLBACK_MSG};
+use crate::appbar_docking::{AppBarDockController, APPBAR_CALLBACK_MSG, AUTOHIDE_TRIGGER_PX};
 use crate::bar_layout::{
     compute_bar_layout, compute_drop_slot_index, hit_test_bar, reorder_shortcut_slice,
     scale_for_dpi, BarHitTarget, BarLayoutMetrics,
@@ -53,7 +53,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("BockBarTopToolbarClass");
-const AUTOHIDE_TIMER_ID: usize = 1;
+const AUTOHIDE_COLLAPSE_TIMER_ID: usize = 1;
+const AUTOHIDE_REVEAL_TIMER_ID: usize = 2;
 const AUTOHIDE_COLLAPSE_MS: u32 = 350;
 const DRAG_THRESHOLD_PX: i32 = 6;
 const ABN_POSCHANGED: usize = 1;
@@ -89,6 +90,7 @@ struct BarWindowState {
     drop_indicator_index: Option<usize>,
     tracking_mouse_leave: bool,
     autohide_expanded: bool,
+    autohide_reveal_pending: bool,
 }
 
 impl BarWindowState {
@@ -120,7 +122,9 @@ impl BarWindowState {
         match self.config.mode {
             BarMode::Docked => {
                 self.autohide_expanded = true;
-                let _ = unsafe { KillTimer(hwnd, AUTOHIDE_TIMER_ID) };
+                self.autohide_reveal_pending = false;
+                let _ = unsafe { KillTimer(hwnd, AUTOHIDE_COLLAPSE_TIMER_ID) };
+                let _ = unsafe { KillTimer(hwnd, AUTOHIDE_REVEAL_TIMER_ID) };
                 self.dock.dock_top(hwnd, height, alpha);
             }
             BarMode::AutoHide => {
@@ -255,6 +259,7 @@ pub fn create_bar_window(
         drop_indicator_index: None,
         tracking_mouse_leave: false,
         autohide_expanded,
+        autohide_reveal_pending: false,
     }));
 
     let raw_state = Rc::into_raw(state);
@@ -483,10 +488,27 @@ unsafe fn handle_mouse_move(hwnd: HWND, shared: &SharedBarState, x: i32, y: i32)
         }
 
         if st.config.mode == BarMode::AutoHide && !st.autohide_expanded {
-            st.autohide_expanded = true;
-            let _ = KillTimer(hwnd, AUTOHIDE_TIMER_ID);
-            st.apply_window_position(hwnd);
-            needs_repaint = true;
+            if st.config.autohide_show_delay_ms == 0 {
+                st.autohide_expanded = true;
+                st.autohide_reveal_pending = false;
+                let _ = KillTimer(hwnd, AUTOHIDE_COLLAPSE_TIMER_ID);
+                let _ = KillTimer(hwnd, AUTOHIDE_REVEAL_TIMER_ID);
+                st.apply_window_position(hwnd);
+                needs_repaint = true;
+            } else if !st.autohide_reveal_pending {
+                // Require the cursor to stay on the top strip for the configured delay.
+                st.autohide_reveal_pending = true;
+                let _ = SetTimer(
+                    hwnd,
+                    AUTOHIDE_REVEAL_TIMER_ID,
+                    st.config.autohide_show_delay_ms,
+                    None,
+                );
+            }
+            if needs_repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            return;
         }
 
         let layout = st.current_layout(hwnd);
@@ -522,26 +544,57 @@ unsafe fn handle_mouse_leave(hwnd: HWND, shared: &SharedBarState) {
         st.tracking_mouse_leave = false;
         st.hovered = BarHitTarget::EmptyArea;
         st.update_tooltip_for_target(hwnd, BarHitTarget::EmptyArea);
+        if st.autohide_reveal_pending {
+            let _ = KillTimer(hwnd, AUTOHIDE_REVEAL_TIMER_ID);
+            st.autohide_reveal_pending = false;
+        }
         if st.config.mode == BarMode::AutoHide && st.autohide_expanded && !st.is_dragging {
-            let _ = SetTimer(hwnd, AUTOHIDE_TIMER_ID, AUTOHIDE_COLLAPSE_MS, None);
+            let _ = SetTimer(hwnd, AUTOHIDE_COLLAPSE_TIMER_ID, AUTOHIDE_COLLAPSE_MS, None);
         }
     }
     let _ = InvalidateRect(hwnd, None, false);
 }
 
 unsafe fn handle_timer(hwnd: HWND, shared: &SharedBarState, timer_id: usize) {
-    if timer_id != AUTOHIDE_TIMER_ID {
-        return;
-    }
-    let _ = KillTimer(hwnd, AUTOHIDE_TIMER_ID);
-    let mut cursor = POINT::default();
-    let _ = GetCursorPos(&mut cursor);
+    match timer_id {
+        AUTOHIDE_REVEAL_TIMER_ID => {
+            let _ = KillTimer(hwnd, AUTOHIDE_REVEAL_TIMER_ID);
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let monitor = AppBarDockController::primary_monitor_rect(hwnd);
+            let mut should_repaint = false;
 
-    if let Ok(mut st) = shared.try_borrow_mut() {
-        if st.config.mode == BarMode::AutoHide && cursor.y >= st.scaled_bar_height() {
-            st.autohide_expanded = false;
-            st.apply_window_position(hwnd);
+            if let Ok(mut st) = shared.try_borrow_mut() {
+                st.autohide_reveal_pending = false;
+                if st.config.mode == BarMode::AutoHide
+                    && !st.autohide_expanded
+                    && cursor.y <= monitor.top + AUTOHIDE_TRIGGER_PX
+                {
+                    st.autohide_expanded = true;
+                    st.apply_window_position(hwnd);
+                    should_repaint = true;
+                }
+            }
+            if should_repaint {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
         }
+        AUTOHIDE_COLLAPSE_TIMER_ID => {
+            let _ = KillTimer(hwnd, AUTOHIDE_COLLAPSE_TIMER_ID);
+            let mut cursor = POINT::default();
+            let _ = GetCursorPos(&mut cursor);
+            let monitor = AppBarDockController::primary_monitor_rect(hwnd);
+
+            if let Ok(mut st) = shared.try_borrow_mut() {
+                if st.config.mode == BarMode::AutoHide
+                    && cursor.y >= monitor.top + st.scaled_bar_height()
+                {
+                    st.autohide_expanded = false;
+                    st.apply_window_position(hwnd);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

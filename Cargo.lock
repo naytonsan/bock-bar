@@ -52,7 +52,7 @@ checksum = "c2d47281998f4d2ec3a63acf067df95af90e24463102b0e318f2bc3a979722cf"
 
 [[package]]
 name = "bock-bar"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ico",
  "image",
